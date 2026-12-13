@@ -451,34 +451,31 @@ Round 1 logged 2 deadlocks and round 2 logged 9. Reserve and release took their 
 - **Smooth ramp.** A real flash sale arrives as a spike, which is harsher than this ladder.
 - **Few seats.** With only 338 seats, the high steps mostly measured "seat already taken" responses (about half of all reservations in round 3). That is realistic for a sale, but it is not a clean throughput number.
 
-## How this would scale (discussion, not implemented)
+## Scaling: the plan
 
-### Availability target: 99.99% (about 52 minutes of downtime a year)
+What the load tests showed so far: **3 API containers passed 10,000 concurrent users** on one laptop (the ladder stopped there, so the real ceiling is higher). Everything below is what I would do next. None of it is built or measured yet unless it says so.
 
-- **No single point of failure.** Run at least three stateless API instances behind a load balancer, spread across availability zones. Any instance can die. Rolling deploys keep the service up during releases.
-- **Database.** Postgres with a synchronous standby in a second zone and automatic failover (a managed service such as RDS Multi-AZ, or Patroni). Continuous backups with point-in-time recovery. Failover takes tens of seconds, and the 10-minute hold and idempotency keys mean clients can simply retry.
-- **Degrade, don't fall over.** If the primary is unreachable, browsing keeps working from cache and read replicas. Booking returns a clear 503 with retry. Nothing is half-booked because every booking is one transaction.
-- **Multi-region.** Active/passive: a warm standby region with asynchronous replication for regional disasters, accepting a few seconds of possible data loss in that rare case. True multi-region writes aren't worth the complexity for a seat-sale workload.
-- **Safe retries everywhere.** Idempotency keys make client, proxy and queue retries harmless.
+| Requirement | Approach | Status |
+| --- | --- | --- |
+| **99.99% available** (about 52 minutes of downtime a year) | At least 3 API instances across zones behind a load balancer. Postgres with a standby in a second zone and automatic failover. Backups with point-in-time recovery. If the database is down, browsing still works from cache and booking returns a clear 503. Idempotency keys make retries safe. | Described only. Multiple API containers work today. |
+| **Global users** (USD only) | Static files on a CDN. Each event's bookings go to one home region (one writer per event keeps seats correct), so a far-away buyer pays one cross-region round trip (about 100 to 250 ms, inside the 500 ms budget). Seat map reads come from the nearest cache. | Described only. |
+| **1M daily users, 50,000 concurrent** | Most users only browse, and that is served by the cache or CDN. The 1-second edge cache is built and measured. PgBouncer in front of Postgres. A waiting room for flash sales. The sweeper as one scheduled job. | Edge cache: done. The rest: described only. |
+| **Booking p95 under 500 ms** | One short transaction, no network calls inside it, API and database in the same region. | Measured: reserve p95 230 ms at 10,000 users (3 containers, cache on). |
 
-### Global users
+## Further testing
 
-- Serve the static frontend from a CDN so every country gets the page fast.
-- Seat correctness needs one writer per event, so bookings go to that event's home region. A buyer far away pays one cross-region round trip (roughly 100 to 250 ms), which fits inside the 500 ms budget. Reads (the hall map) come from the nearest replica or cache.
-- Choose each event's home region near most of its buyers. The data model already isolates events, so events can be sharded across regions.
-- One currency (USD) avoids exchange-rate issues. Show local-time dates in the browser.
+The next three steps, in order. Each one re-runs the same k6 ladder (extended past 10,000) so the numbers compare.
 
-### 1,000,000 daily users, about 50,000 concurrent at peak
-
-- Most of those users browse. Only a small share book. Cache `GET /events/:id/tiers` for 1 to 2 seconds in Redis or at the CDN, so the polling load of 50,000 viewers (about 10,000 requests a second at a 5-second poll) never reaches Postgres. Use server-sent events later to cut polling.
-- Put PgBouncer in front of Postgres and size the pool to the database, not to the number of users.
-- **The honest bottleneck, found and fixed:** the tier counter row serialized every booking for a tier. It is removed now (round 7). What is left is one Postgres primary taking all writes for an event, which is the limit to watch.
-- For a flash sale, add a virtual waiting room or a queue in front of `POST /bookings`, with rate limiting per user, so the database sees a steady stream and not a spike.
-- Run the sweeper as a single scheduled job (or leader-elected) at that size instead of on every instance.
-
-### Booking request p95 under 500 ms
-
-- The booking path is one short transaction of a few indexed statements, with no network calls inside it (payment happens afterwards). In the same region as the database that is single-digit to tens of milliseconds.
-- Keep API and database in the same region, use connection pooling, and keep transactions short. Sorted lock order avoids deadlock retries.
-- Cross-region users add one round trip (see above). Measure with a load test (for example k6) and watch p95 per region.
-- If the database slows down, shed load early with timeouts and the waiting room instead of letting requests queue up.
+1. **Vertical scaling: make one machine bigger.**
+   - Give the API container 1, 2, 4 and 8 CPUs (`cpus` limit in the scale file) and set `WEB_CONCURRENCY` to match. Round 4 tried this and it did not help, but that was before the hot row was removed, so it needs repeating.
+   - Give Postgres more CPUs and memory and tune it (`shared_buffers`, `max_connections`).
+   - Question answered: how far does one bigger box go before it stops improving?
+2. **Horizontal scaling: more machines.**
+   - Run 1, 2, 3, 6 and 10 API containers behind nginx, with PgBouncer so the connection count stays under Postgres's limit (3 containers at 25 connections each is already 75 of 100).
+   - Put the API, Postgres and nginx on separate machines, and run k6 from several machines. One laptop cannot generate 50,000 users, and it shared its 16 threads with everything else.
+   - Question answered: does capacity grow with every container, and what is the next limit (Postgres primary, nginx, or the network)?
+3. **Rust rewrite of the API: only if the first two show Node is the limit.**
+   - Why consider it: with one container, Node sat at 100% of one CPU core (round 7). A Rust API (axum plus sqlx, same SQL, same schema, same endpoints) would use less CPU per request and get more out of each container.
+   - What it would not fix: the single Postgres primary taking all writes. If the database is the limit by then, Rust gains little.
+   - How I would test it: keep the migrations and k6 script as they are, run the same tests (`test:concurrency`, `test:churn`) against it, then compare requests per second per container with the Node version.
+   - Not measured: I do not know the speedup yet, so I would not claim one before testing.
