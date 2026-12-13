@@ -1,5 +1,6 @@
+import { useEffect, useRef } from 'react';
 import type { Tier } from '../types';
-import { ROWS, TierBlock } from './TierBlock';
+import { TierBlock } from './TierBlock';
 
 type Props = {
   tiers: Tier[];
@@ -9,17 +10,23 @@ type Props = {
 };
 
 export function Hall({ tiers, picks, locked, onToggle }: Props) {
-  let row = 0;
+  // On phones the hall is wider than the screen and scrolls sideways: start in the middle, facing the stage.
+  const ref = useRef<HTMLDivElement>(null);
+  const ready = tiers.length > 0;
+  useEffect(() => {
+    const el = ref.current;
+    if (el && ready) el.scrollLeft = (el.scrollWidth - el.clientWidth) / 2;
+  }, [ready]);
   return (
     <>
       <div className="stage">STAGE</div>
-      <div className={`hall ${locked ? 'locked' : ''}`}>
+      <div ref={ref} className={`hall ${locked ? 'locked' : ''}`}>
+        <div className="hall-inner">
         {/* Price order = venue order: VIP closest to the stage, GA at the back. Tiers differ by icon shape only. */}
-        {[...tiers].sort((a, b) => b.priceCents - a.priceCents).map((t) => {
-          const first = row;
-          row += ROWS[t.name] ?? 3;
-          return <TierBlock key={t.id} tier={t} firstRow={first} picks={locked ? [] : picks[t.id] ?? []} onToggle={(seat) => onToggle(t, seat)} />;
-        })}
+        {[...tiers].sort((a, b) => b.priceCents - a.priceCents).map((t) => (
+          <TierBlock key={t.id} tier={t} picks={locked ? [] : picks[t.id] ?? []} onToggle={(seat) => onToggle(t, seat)} />
+        ))}
+        </div>
       </div>
       <div className="legend">
         <span><i className="dot avail" /> Available</span>

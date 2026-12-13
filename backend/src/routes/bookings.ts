@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import type pg from 'pg';
+import PDFDocument from 'pdfkit';
 import { pool } from '../db.ts';
+import { seatLabel } from '../layout.ts';
 
 export const bookingsRouter = Router();
 
@@ -65,7 +67,7 @@ bookingsRouter.post('/', async (req, res) => {
   try {
     const id = await tx(async (c) => {
       let total = 0;
-      const priced: [number, number[], number][] = [];
+      const priced: [number, number[], number, string[]][] = [];
       for (const [tierId, seats] of lines) {
         const q = seats.length;
         // RACE-CONDITION GUARD. Check and decrement are ONE atomic statement. Postgres row-locks the
@@ -74,12 +76,13 @@ bookingsRouter.post('/', async (req, res) => {
         // number of app instances because the lock lives in the database, not in Node memory.
         const r = await c.query(
           `UPDATE tiers SET remaining = remaining - $1
-            WHERE id = $2 AND event_id = $3 AND remaining >= $1 RETURNING price_cents, capacity`,
+            WHERE id = $2 AND event_id = $3 AND remaining >= $1 RETURNING price_cents, capacity, first_row AS "firstRow", row_sizes AS "rowSizes"`,
           [q, tierId, eventId]);
         if (r.rowCount === 0) throw new HttpError(409, `tier ${tierId} not found for event or not enough tickets`);
-        if (seats.some((s) => s >= r.rows[0].capacity)) throw new HttpError(400, `tier ${tierId} has no such seat`);
-        total += r.rows[0].price_cents * q;
-        priced.push([tierId, seats, r.rows[0].price_cents]);
+        const { price_cents: price, capacity, firstRow, rowSizes } = r.rows[0];
+        if (seats.some((s) => s >= capacity)) throw new HttpError(400, `tier ${tierId} has no such seat`);
+        total += price * q;
+        priced.push([tierId, seats, price, seats.map((s) => seatLabel(firstRow, rowSizes, s))]);
       }
       // A concurrent retry with the same key blocks here on the unique index until the first
       // commits, then DO NOTHING fires. We roll back (returning the stock) and serve the original.
@@ -89,14 +92,16 @@ bookingsRouter.post('/', async (req, res) => {
          ON CONFLICT (user_id, idempotency_key) DO NOTHING RETURNING id`,
         [userId, eventId, total, idempotencyKey, HOLD_MINUTES]);
       if (b.rowCount === 0) throw new HttpError(200, 'duplicate');
-      for (const [tierId, seats, price] of priced) {
+      for (const [tierId, seats, price, labels] of priced) {
         await c.query(`INSERT INTO booking_items (booking_id, tier_id, quantity, unit_price_cents) VALUES ($1,$2,$3,$4)`,
           [b.rows[0].id, tierId, seats.length, price]);
         // SEAT-LEVEL GUARD. If another booking already holds any of these seats, the primary key rejects
         // the insert (23505, handled below as 409). A concurrent buyer of the same seat blocks here until
         // the first transaction commits or rolls back, so only one of them can ever own it.
-        await c.query(`INSERT INTO booking_seats (tier_id, seat_no, booking_id) SELECT $1, unnest($2::int[]), $3`,
-          [tierId, seats, b.rows[0].id]);
+        await c.query(
+          `INSERT INTO booking_seats (tier_id, seat_no, booking_id, label)
+           SELECT $1, s.seat, $3, s.label FROM unnest($2::int[], $4::text[]) AS s(seat, label)`,
+          [tierId, seats, b.rows[0].id, labels]);
       }
       return b.rows[0].id as string;
     });
@@ -120,8 +125,9 @@ bookingsRouter.post('/:id/pay', async (req, res) => {
     // Only one of {pay, expiry sweeper} can move PENDING to a final state: the WHERE on status
     // makes the transition atomic, so stock is released at most once.
     const r = await c.query(
-      `UPDATE bookings SET status = $2 WHERE id = $1 AND status = 'PENDING' AND expires_at > now() RETURNING id`,
-      [id, succeed ? 'CONFIRMED' : 'FAILED']);
+      `UPDATE bookings SET status = $2, paid_at = CASE WHEN $3::boolean THEN now() END
+        WHERE id = $1 AND status = 'PENDING' AND expires_at > now() RETURNING id`,
+      [id, succeed ? 'CONFIRMED' : 'FAILED', succeed]);
     if (r.rowCount === 0) return false;
     if (!succeed) await releaseStock(c, [id]);
     return true;
@@ -134,6 +140,75 @@ bookingsRouter.get('/:id', async (req, res) => {
   if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: 'invalid booking id' });
   const b = await findBooking(pool, 'b.id = $1', [req.params.id]);
   b ? res.json(b) : res.status(404).json({ error: 'not found' });
+});
+
+// The ticket data behind both the on-screen ticket and the PDF. Only paid (CONFIRMED) bookings have tickets.
+// Anyone holding the booking id can fetch it; ids are random UUIDs. A real app would also check the signed-in user.
+async function loadTicket(id: string) {
+  const { rows } = await pool.query(
+    `SELECT b.id, b.status, b.total_cents AS "totalCents", b.paid_at AS "paidAt",
+            e.id AS "eventId", e.name AS "eventName", e.starts_at AS "startsAt",
+            t.name AS tier, bi.unit_price_cents AS "priceCents", s.seat_no AS "seatNo", s.label
+       FROM bookings b
+       JOIN events e ON e.id = b.event_id
+       JOIN booking_seats s ON s.booking_id = b.id
+       JOIN tiers t ON t.id = s.tier_id
+       JOIN booking_items bi ON bi.booking_id = b.id AND bi.tier_id = s.tier_id
+      WHERE b.id = $1 ORDER BY t.price_cents DESC, s.seat_no`, [id]);
+  if (rows.length === 0) return null;
+  const f = rows[0];
+  return {
+    bookingId: f.id as string, status: f.status as string,
+    event: { id: f.eventId as number, name: f.eventName as string, startsAt: f.startsAt as Date },
+    tickets: rows.map((r) => ({ tier: r.tier as string, label: r.label as string, seatNo: r.seatNo as number, priceCents: r.priceCents as number })),
+    payment: { status: 'PAID', method: 'Simulated payment', totalCents: f.totalCents as number, paidAt: f.paidAt as Date },
+  };
+}
+
+bookingsRouter.get('/:id/ticket', async (req, res) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: 'invalid booking id' });
+  const t = await loadTicket(req.params.id);
+  if (!t) return res.status(404).json({ error: 'not found' });
+  if (t.status !== 'CONFIRMED') return res.status(409).json({ error: 'tickets are issued only after payment' });
+  res.json(t);
+});
+
+// One page per seat.
+bookingsRouter.get('/:id/ticket.pdf', async (req, res) => {
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return res.status(400).json({ error: 'invalid booking id' });
+  const t = await loadTicket(req.params.id);
+  if (!t) return res.status(404).json({ error: 'not found' });
+  if (t.status !== 'CONFIRMED') return res.status(409).json({ error: 'tickets are issued only after payment' });
+
+  const usd = (c: number) => `$${(c / 100).toFixed(2)}`;
+  const when = (d: Date) => d.toLocaleString('en-US', { dateStyle: 'full', timeStyle: 'short', timeZone: 'UTC' }) + ' UTC';
+  res.setHeader('content-type', 'application/pdf');
+  res.setHeader('content-disposition', `attachment; filename="tickets-${t.bookingId.slice(0, 8)}.pdf"`);
+  const doc = new PDFDocument({ size: [560, 260], margin: 0, autoFirstPage: false });
+  doc.pipe(res);
+  t.tickets.forEach((k, i) => {
+    doc.addPage();
+    doc.rect(0, 0, 560, 50).fill('#1c1b22');
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(20).text(t.event.name, 24, 15, { width: 512 });
+    doc.fillColor('#1c1b22');
+    const rows: [string, string][] = [
+      ['Event ID', String(t.event.id)], ['Date', when(t.event.startsAt)], ['Tier', k.tier],
+      ['Ticket price', usd(k.priceCents)], ['Order', t.bookingId.slice(0, 8)],
+    ];
+    rows.forEach(([label, value], n) => {
+      doc.font('Helvetica').fontSize(8).fillColor('#6b6a75').text(label.toUpperCase(), 24, 66 + n * 30);
+      doc.font('Helvetica-Bold').fontSize(12).fillColor('#1c1b22').text(value, 24, 77 + n * 30, { width: 330 });
+    });
+    doc.roundedRect(380, 66, 156, 110, 8).lineWidth(1.5).stroke('#1c1b22');
+    doc.font('Helvetica').fontSize(8).fillColor('#6b6a75').text('SEAT', 380, 76, { width: 156, align: 'center' });
+    doc.font('Helvetica-Bold').fontSize(54).fillColor('#1c1b22').text(k.label, 380, 92, { width: 156, align: 'center' });
+    doc.font('Helvetica').fontSize(10).text(k.tier, 380, 156, { width: 156, align: 'center' });
+    doc.rect(0, 222, 560, 38).fill('#f3f2f7');
+    doc.fillColor('#1c1b22').font('Helvetica').fontSize(9)
+      .text(`Payment: ${t.payment.status} | ${t.payment.method} | order total ${usd(t.payment.totalCents)} | ${when(t.payment.paidAt)}`, 24, 232, { width: 512 })
+      .text(`Ticket ${i + 1} of ${t.tickets.length}`, 24, 245, { width: 512 });
+  });
+  doc.end();
 });
 
 async function releaseStock(c: pg.PoolClient, bookingIds: string[]) {

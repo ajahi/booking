@@ -19,6 +19,9 @@ export const tiers = pgTable('tiers', {
   priceCents: integer('price_cents').notNull(),
   capacity: integer('capacity').notNull(),
   remaining: integer('remaining').notNull(),
+  // Hall layout, front to back: seats per row, and the tier's first row in the whole hall. See layout.ts.
+  firstRow: integer('first_row').notNull().default(0),
+  rowSizes: integer('row_sizes').array().notNull().default(sql`'{}'::int[]`),
 }, (t) => [
   unique().on(t.eventId, t.name),
   check('tiers_price_check', sql`${t.priceCents} >= 0`),
@@ -39,6 +42,7 @@ export const bookings = pgTable('bookings', {
   idempotencyKey: text('idempotency_key').notNull(),
   // PENDING bookings hold stock only until this time; a sweeper marks them EXPIRED and returns the stock.
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  paidAt: timestamp('paid_at', { withTimezone: true }), // set when the simulated payment succeeds
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   // Idempotency: a retried request (same user, same key) cannot create a second
@@ -53,6 +57,8 @@ export const bookings = pgTable('bookings', {
 export const bookingSeats = pgTable('booking_seats', {
   tierId: integer('tier_id').notNull().references(() => tiers.id),
   seatNo: integer('seat_no').notNull(),
+  // Human-readable position, e.g. "C7". Saved at booking time so a printed ticket never changes if the layout does.
+  label: text('label').notNull().default(''),
   bookingId: uuid('booking_id').notNull().references(() => bookings.id, { onDelete: 'cascade' }),
 }, (t) => [primaryKey({ columns: [t.tierId, t.seatNo] })]);
 

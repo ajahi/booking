@@ -96,7 +96,7 @@ export default function App() {
         <PaymentModal booking={booking} lines={bookedLines} busy={busy}
           onPay={() => pay(true)} onCancel={() => pay(false)} onExpire={() => setBooking({ ...booking, status: 'EXPIRED' })} />
       )}
-      {booking?.status === 'CONFIRMED' && <SuccessModal booking={booking} lines={bookedLines} onDone={startOver} />}
+      {booking?.status === 'CONFIRMED' && <SuccessModal booking={booking} onDone={startOver} />}
       {(booking?.status === 'FAILED' || booking?.status === 'EXPIRED') && (
         <FailureModal booking={booking as Booking & { status: 'FAILED' | 'EXPIRED' }} lines={bookedLines} onDone={startOver} />
       )}
