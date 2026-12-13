@@ -32,6 +32,12 @@ API=http://localhost:8080 npm run test:concurrency
 
 It needs the app running and at least two free VIP seats. It sells out VIP and leaves those seats held, so reset with `docker compose down && docker compose up --build` before demoing again.
 
+A second test guards against deadlocks between reserving and cancelling:
+
+```bash
+API=http://localhost:8080 npm run test:churn   # 40 workers reserve and cancel the same 5 GA seats; expects zero server errors
+```
+
 **Local development without rebuilding images:** run `docker compose up -d db`, then `npm run db:migrate && npm run db:seed && npm run dev` in `backend/`, and `npm run dev` in `frontend/` (http://localhost:5173, proxies the API).
 
 ---
@@ -167,9 +173,138 @@ This is the core of the exercise. The code comments in `backend/src/routes/booki
 
 - A seat released by expiry can take up to about 10 seconds to turn green because the sweeper runs on a timer.
 - Only the concurrency behaviour has automated tests. There are no UI or API unit tests.
-- The p95 and scale numbers below are design reasoning. I did not load-test them.
+- The scale section below is design reasoning. The load test in the next section measured this one local setup only, not a production server or multiple regions.
 
 ---
+
+## Load testing (k6)
+
+The script is `k6/load.js`. It measures how many concurrent users this setup carries before the 500 ms p95 target or the error budget breaks.
+
+```bash
+docker compose up --build          # the app must be running
+k6 run k6/load.js                  # about 9 minutes, prints a table per step
+STEPS=100,500,1000 HOLD=30 k6 run k6/load.js   # a shorter custom ladder
+```
+
+The k6 CLI is installed separately (https://k6.io). Results are also written to `k6/results/summary.json` (git-ignored).
+
+### What it simulates
+
+Each virtual user is one person with the page open. Users climb in steps (100, 300, 600, 1,000, 2,000, 3,500, 5,000, 8,000). Each step ramps for 15 seconds, then is measured for 45 seconds on its own.
+
+- **90% browsers:** load the page and the event once, then poll `GET /events/1/tiers` every 4 to 6 seconds, like the real UI.
+- **10% buyers:** pick a random free seat, wait a moment, reserve it, wait again, then cancel (so seats recycle and the hall never sells out).
+- A `409` on reserve (someone else took the seat) is a normal answer and is not counted as an error.
+- A step **passes** when tiers p95 is under 500 ms, reserve p95 is under 500 ms, and under 1% of requests fail.
+
+### The machine it ran on
+
+Run on 13 December 2026. Everything ran on one laptop, **including k6 itself**, which used about 3 GB of RAM and competed for the same CPU.
+
+| Item | Value |
+| --- | --- |
+| CPU | Intel Core i7-11800H, 8 cores / 16 threads, 2.3 GHz |
+| RAM | 15.8 GB total |
+| OS | Windows 11 |
+| Docker Desktop | 16 CPUs and 7.6 GB visible to containers |
+| Containers | 1 nginx, 1 Node 24 API, 1 Postgres 16 (one of each) |
+| API database pool | 10 connections (the node-postgres default) |
+| k6 | v2.2.0 |
+
+This is **not** a 32 GB server. A dedicated machine of that size, without the load generator on it, would do better.
+
+### Results: round 1, baseline (nothing tuned)
+
+| Concurrent users | Requests/s | Tiers p95 | Tiers p99 | Reserve p95 | Failed | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 | 26 | 4 ms | 5 ms | 7 ms | 0% | pass |
+| 300 | 78 | 4 ms | 5 ms | 6 ms | 0% | pass |
+| 600 | 155 | 4 ms | 5 ms | 6 ms | 0% | pass |
+| **1,000** | **259** | **6 ms** | **9 ms** | **7 ms** | **0%** | **pass** |
+| 2,000 | 519 | 14 ms | 52 ms | 13 ms | 9.3% | fail |
+| 3,500 | 859 | 308 ms | 1,939 ms | 1,934 ms | 43.8% | fail |
+| 5,000 | 1,108 | 1,244 ms | 1,764 ms | n/a | 56.8% | fail |
+| 8,000 | 1,435 | 6,914 ms | 8,633 ms | n/a | 60.3% | fail |
+
+**Highest passing step in round 1: 1,000 concurrent users.** (Rounds 2 and 3 below improve on this.) In total about 4,900 seats were reserved and about 2,500 reservations hit `409` (seat taken). At 5,000 and 8,000 users every seat was already held, so the buyers had nothing to reserve and there is no reserve latency to show.
+
+Peak container usage during the run:
+
+| Container | Peak CPU | Peak memory |
+| --- | --- | --- |
+| nginx (frontend) | about 1,450% (14 cores) | 80 MiB |
+| Postgres | about 930% (about 9 cores) | 56 MiB |
+| Node API | about 90% (one core) | 357 MiB |
+
+### Round 2: nginx keep-alive
+
+The only change between rounds: nginx now keeps connections to the API open and reuses them (`upstream api { keepalive 256; }` plus `proxy_http_version 1.1` in `frontend/nginx.conf`), and Node's `keepAliveTimeout` is raised above nginx's so nginx never reuses a connection Node already closed (`backend/src/server.ts`). Same script, same ladder, same machine.
+
+| Concurrent users | Round 1 failed | Round 1 tiers p95 | Round 2 failed | Round 2 tiers p95 | Round 2 tiers p99 | Round 2 reserve p95 | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 0% | 4 ms | 0% | 4 ms | 4 ms | 7 ms | pass |
+| 300 | 0% | 4 ms | 0% | 4 ms | 5 ms | 6 ms | pass |
+| 600 | 0% | 4 ms | 0.01% | 4 ms | 161 ms | 6 ms | pass |
+| 1,000 | 0% | 6 ms | 0% | 4 ms | 6 ms | 5 ms | pass |
+| **2,000** | **9.3%** | 14 ms | **0%** | **8 ms** | 396 ms | 6 ms | **pass** (was fail) |
+| 3,500 | 43.8% | 308 ms | 0.01% | 1,246 ms | 1,315 ms | 2,325 ms | fail |
+| 5,000 | 56.8% | 1,244 ms | 0% | 3,174 ms | 3,520 ms | 8,733 ms | fail |
+| 8,000 | 60.3% | 6,914 ms | 0% | 7,779 ms | 7,969 ms | 19,600 ms | fail |
+
+**Highest passing step: 2,000 concurrent users, up from 1,000.** About 10,500 seats were reserved and about 6,100 reservations got `409` (seat taken).
+
+- **The nginx errors are gone.** The error log has zero lines, down from thousands of `Address not available`. nginx peak CPU dropped from about 1,450% to 35%.
+- **The failure mode changed.** Before, requests were rejected (errors). Now almost nothing fails, but requests queue and get slow past 2,000 users. So the throughput column is not comparable at the top steps: round 1 "served" more requests per second partly because failed requests return instantly.
+- **The database is the next limit.** Postgres peaked at about 960% CPU, which is 10 fully busy connections (the default pool size). The Node API still peaked at about 92% of one core, with 512 MiB of memory.
+- **The deadlock count went up:** 9 this time against 2 before, with about twice as many reservations. Both runs are about 0.05% of reservations, so it is the same bug (see below), not a new one.
+- **The load generator was also struggling.** At 13:44, during the 3,500-user step, k6 logged a Windows error about running out of socket buffer space on its own side. So the three failing steps are partly limited by the test machine, not only by the app.
+- **Correctness held again.** Counters matched the seat table exactly (drift 0).
+
+### Round 3: deadlock fix, bigger database pool, tiers cache
+
+Three changes on top of round 2, applied together (so the gain below is the sum of all three, not split between them):
+
+1. **Deadlock fix.** Cancelling or expiring a booking now locks the tier rows first, in id order, then deletes the seats. That is the same order a reservation uses. Before, release took them in the opposite order, and a reserve and a cancel on the same seat could wait on each other (`releaseStock` in `backend/src/routes/bookings.ts`).
+2. **Database pool 10 to 30** connections (`PG_POOL_MAX`, `backend/src/db.ts`).
+3. **Tiers cache.** `GET /events/:id/tiers` is computed at most once a second and shared by every concurrent request. It is cleared right after this instance reserves, pays or expires a booking, so a buyer sees their own change immediately (`backend/src/routes/events.ts`). With several API instances another instance can serve data up to 1 second old. That is fine for a seat map, because the booking itself is always decided by the database and never by the cache.
+
+| Concurrent users | Round 1 | Round 2 | Round 3 failed | Round 3 tiers p95 | Round 3 tiers p99 | Round 3 reserve p95 | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | pass | pass | 0% | 4 ms | 5 ms | 6 ms | pass |
+| 2,000 | fail (9.3% errors) | pass | 0% | 6 ms | 12 ms | 6 ms | pass |
+| 3,500 | fail (43.8% errors) | fail (slow, 1,246 ms) | 0% | 8 ms | 47 ms | 5 ms | **pass** |
+| 5,000 | fail (56.8% errors) | fail (slow, 3,174 ms) | 0% | 55 ms | 664 ms | 170 ms | **pass** |
+| 8,000 | fail (60.3% errors) | fail (slow, 7,779 ms) | 0% | 1,482 ms | 2,072 ms | 2,540 ms | fail |
+
+**Highest passing step: 5,000 concurrent users** (round 1: 1,000, round 2: 2,000), at about 1,300 requests per second, with no failed requests at any step. About 17,500 reservations succeeded and about 16,900 got `409` (seat taken).
+
+- **Deadlocks: 0.** The log has none (round 2 had 9). A new test, `npm run test:churn`, runs 40 workers reserving and cancelling the same 5 seats. Before the fix it failed every time with 14 to 36 server errors per run. After the fix it passes with 0.
+- **Database load fell** from a peak of about 960% CPU to about 330%, because the cache removed most of the tiers queries.
+- **At 8,000 users the Node API is probably the limit.** It peaked at about 111% CPU, so its one core was full (nginx peaked at 99%, Postgres at 334%). I did not run a round that proves this. Node is single-threaded, so the next step is several API instances behind nginx.
+- **Correctness held** again: counters matched the seat table exactly (drift 0), and nginx logged no errors.
+
+### What limited it, round by round
+
+1. **Round 1: nginx ran out of ports.** The log showed `connect() to the API failed (99: Address not available)`. nginx opened a new connection to the API for every request and ran out of ports. Fixed by keep-alive in round 2.
+2. **Round 2: the database.** Postgres sat at about 960% CPU (10 fully busy connections), because every tiers request ran several uncached subqueries. Fixed by the cache and the larger pool in round 3.
+3. **Round 3: probably the single Node process** at 8,000 users.
+
+### Correctness under load
+
+Across all three rounds (about 33,000 reservations in total, with heavy contention for the same seats), **no seat was double-booked**. After every run, held seats equalled capacity and the tier counters matched the seat table exactly (drift 0).
+
+### The deadlock the test found (fixed in round 3)
+
+Round 1 logged 2 deadlocks and round 2 logged 9. Reserve and release took their locks in opposite orders, so a reserve and a cancel on the same seat could each wait on the other and Postgres would abort one of them with a server error. It is fixed by taking the tier lock first in both (see round 3), and `npm run test:churn` guards against it coming back.
+
+### Not done yet, and caveats
+
+- **Several API instances** are not run yet. That is the likely next step past 5,000, and it would also need the database pool kept under Postgres's connection limit (`instances x PG_POOL_MAX` must stay under `max_connections`, which is 100 here), or PgBouncer in front.
+- **One machine, three runs.** The load generator shared the CPU with the app, and at the 3,500-user step in round 2 k6 itself ran low on socket buffer space. Treat 5,000 as a floor and not a ceiling for better hardware, and treat the 8,000 step as partly limited by the test machine.
+- **Changes are not isolated.** Round 3 applied three changes at once, so I can't say how much each one added.
+- **Smooth ramp.** A real flash sale arrives as a spike, which is harsher than this ladder.
+- **Few seats.** With only 338 seats, the high steps mostly measured "seat already taken" responses (about half of all reservations in round 3). That is realistic for a sale, but it is not a clean throughput number.
 
 ## How this would scale (discussion, not implemented)
 

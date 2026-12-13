@@ -14,11 +14,16 @@ eventsRouter.get('/:id', async (req, res) => {
   event ? res.json(event) : res.status(404).json({ error: 'not found' });
 });
 
-// GET /events/:id/tiers: availability, i.e. every tier of an event with how many tickets are left.
-eventsRouter.get('/:id/tiers', async (req, res) => {
-  const eventId = Number(req.params.id);
-  if (!Number.isInteger(eventId)) return res.status(400).json({ error: 'invalid event id' });
+// Tiers are the hot read: every open page polls them every 5 s, and the query has several subqueries. So the result is
+// cached in memory for 1 s and shared by all concurrent requests for the same event (one query, however many callers).
+// The cache is cleared right after this instance changes anything (reserve, pay, expiry), so the buyer sees their own
+// change at once. With several API instances another instance may serve data up to 1 s old: fine for a seat map, because
+// the booking itself is always decided by the database, never by this cache.
+const TIERS_TTL_MS = 1000;
+const tiersCache = new Map<number, { at: number; data: Promise<unknown[]> }>();
+export const invalidateTiers = () => tiersCache.clear();
 
+async function queryTiers(eventId: number) {
   // `held` = tickets sitting in unexpired PENDING bookings (reserved, not yet paid). They are already
   // subtracted from `remaining`; the UI shows them as "on hold" so buyers know they may come back.
   const { rows } = await pool.query(
@@ -32,8 +37,27 @@ eventsRouter.get('/:id/tiers', async (req, res) => {
                        WHERE s.tier_id = t.id AND b.status = 'PENDING' AND b.expires_at > now()), '{}') AS "heldSeats"
        FROM tiers t WHERE t.event_id = $1 ORDER BY t.price_cents DESC`, [eventId]);
   // Position label ("C7") for every seat, so the UI can show it on hover without knowing the layout rules.
-  res.json(rows.map((t) => ({
+  return rows.map((t) => ({
     ...t,
     labels: Array.from({ length: t.capacity }, (_, seat) => seatLabel(t.firstRow, t.rowSizes, seat)),
-  })));
+  }));
+}
+
+// GET /events/:id/tiers: availability, i.e. every tier of an event with how many tickets are left.
+eventsRouter.get('/:id/tiers', async (req, res) => {
+  const eventId = Number(req.params.id);
+  if (!Number.isInteger(eventId)) return res.status(400).json({ error: 'invalid event id' });
+
+  let hit = tiersCache.get(eventId);
+  if (!hit || Date.now() - hit.at >= TIERS_TTL_MS) {
+    if (tiersCache.size > 100) tiersCache.clear(); // ids come from the URL: never let the cache grow without bound
+    hit = { at: Date.now(), data: queryTiers(eventId) };
+    tiersCache.set(eventId, hit);
+  }
+  try {
+    res.json(await hit.data);
+  } catch (e) {
+    tiersCache.delete(eventId); // don't cache a failure
+    throw e;
+  }
 });
