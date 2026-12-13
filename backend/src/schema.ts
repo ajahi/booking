@@ -37,6 +37,8 @@ export const bookings = pgTable('bookings', {
   status: bookingStatus('status').notNull(),
   totalCents: integer('total_cents').notNull(),
   idempotencyKey: text('idempotency_key').notNull(),
+  // PENDING bookings hold stock only until this time; a sweeper marks them EXPIRED and returns the stock.
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   // Idempotency: a retried request (same user, same key) cannot create a second
