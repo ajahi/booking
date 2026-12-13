@@ -1,4 +1,6 @@
-# `docker compose up --build` starts everything: db, API (migrates + seeds itself), UI.
+# The normal setup: three tiers, one container each.
+#   docker compose up --build        -> UI + API on http://localhost:8080
+# For the scaled-up version used in the load tests, see docker-compose-scale.yml.
 services:
   db:
     image: postgres:16
@@ -8,24 +10,34 @@ services:
       POSTGRES_DB: tickets
     ports:
       - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # data survives `docker compose down`; `down -v` wipes it
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d tickets"]
       interval: 2s
       retries: 20
 
+  # API. On start it migrates and seeds (both idempotent), then serves.
   backend:
     build: ./backend
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/tickets
+      WEB_CONCURRENCY: 1   # one Node process (see README, round 4: more did not help)
+      PG_POOL_MAX: 30
     ports:
       - "3000:3000"
     depends_on:
       db:
         condition: service_healthy
 
+  # nginx: serves the built React files, proxies /events and /bookings to the API,
+  # and keeps a 1-second edge cache of the seat map (frontend/default.conf.template).
   frontend:
     build: ./frontend
     ports:
       - "8080:80"
     depends_on:
       - backend
+
+volumes:
+  pgdata:

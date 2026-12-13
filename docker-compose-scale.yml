@@ -1,0 +1,58 @@
+# The scaled-up setup used for the k6 load tests: several API containers behind nginx.
+#   docker compose -f docker-compose-scale.yml up -d --build
+#   BACKEND_REPLICAS=2 EDGE_CACHE_OFF=1 docker compose -f docker-compose-scale.yml up -d --build
+# Same ports and database volume as docker-compose.yml, so run only one of the two at a time:
+# `docker compose down --remove-orphans` (or the same with -f docker-compose-scale.yml) before switching.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tickets
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tickets"]
+      interval: 2s
+      retries: 20
+
+  # Runs migrations and the seed once, then exits. Without it, several API containers starting
+  # together would race on the seed.
+  migrate:
+    build: ./backend
+    command: ["sh", "-c", "npm run db:migrate && npm run db:seed"]
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/tickets
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backend:
+    build: ./backend
+    command: ["npm", "start"]
+    deploy:
+      replicas: ${BACKEND_REPLICAS:-3}   # API containers; nginx finds all of them through the name `backend`
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/tickets
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}   # Node processes per container (the cluster module)
+      # Pool per Node process. Postgres allows 100 connections, so replicas x WEB_CONCURRENCY x this must stay under 100.
+      PG_POOL_MAX: ${PG_POOL_MAX:-25}
+    # No host port: several replicas cannot all publish 3000. The API is reached through nginx on 8080.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build: ./frontend
+    environment:
+      EDGE_CACHE_OFF: ${EDGE_CACHE_OFF:-0}   # 1 = no edge cache in front of the seat map (for A/B load tests)
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

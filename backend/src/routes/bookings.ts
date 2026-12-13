@@ -232,11 +232,13 @@ async function releaseStock(c: pg.PoolClient, bookingIds: string[]) {
 
 // Expiry sweeper: PENDING holds past expires_at become EXPIRED and their stock goes back on sale.
 // Safe to run on every instance at once: the status transition is atomic per row.
-export async function expireStaleBookings() {
-  await tx(async (c) => {
+export async function expireStaleBookings(): Promise<number> {
+  const expired = await tx(async (c) => {
     const r = await c.query(
       `UPDATE bookings SET status = 'EXPIRED' WHERE status = 'PENDING' AND expires_at <= now() RETURNING id`);
     if (r.rowCount) await releaseStock(c, r.rows.map((x) => x.id));
+    return r.rowCount ?? 0;
   });
-  invalidateTiers();
+  if (expired) invalidateTiers();
+  return expired;
 }

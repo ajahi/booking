@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 const API = process.env.API ?? 'http://localhost:3000';
 const run = Date.now();
 const json = { 'content-type': 'application/json' };
-const getGa = async () => (await (await fetch(`${API}/events/1/tiers`)).json()).find((t: any) => t.name === 'GA');
+const getGa = async () => (await (await fetch(`${API}/events/1/tiers?fresh=${Date.now()}`)).json()).find((t: any) => t.name === 'GA');
 
 const ga = await getGa();
 const taken = new Set([...ga.takenSeats, ...ga.heldSeats]);

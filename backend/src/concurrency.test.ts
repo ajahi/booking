@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 const API = process.env.API ?? 'http://localhost:3000';
 const run = Date.now(); // unique keys per run so reruns don't hit idempotency
-const getVip = async () => (await (await fetch(`${API}/events/1/tiers`)).json()).find((t: any) => t.name === 'VIP');
+const getVip = async () => (await (await fetch(`${API}/events/1/tiers?fresh=${Date.now()}`)).json()).find((t: any) => t.name === 'VIP');
 
 const book = (user: string, tierId: number, seats: number[]) =>
   fetch(`${API}/bookings`, {

@@ -22,12 +22,14 @@ export default function App() {
   // server returns the same booking instead of creating a second one. Reset when the cart changes.
   const [idemKey, setIdemKey] = useState(() => crypto.randomUUID());
 
-  const loadTiers = () => api<Tier[]>(`/events/${EVENT_ID}/tiers`).then(setTiers).catch((e) => setError(e.message));
+  // `fresh` skips the edge cache (nginx/CDN may hold the seat map for up to 1 s), so buyers see their own change at once.
+  const loadTiers = (fresh = false) =>
+    api<Tier[]>(`/events/${EVENT_ID}/tiers${fresh ? `?fresh=${Date.now()}` : ''}`).then(setTiers).catch((e) => setError(e.message));
 
   useEffect(() => {
     api<Event>(`/events/${EVENT_ID}`).then(setEvent).catch((e) => setError(e.message));
     loadTiers();
-    const t = setInterval(loadTiers, 5000); // keep availability fresh
+    const t = setInterval(() => loadTiers(), 5000); // keep availability fresh (cacheable)
     return () => clearInterval(t);
   }, []);
 
@@ -69,7 +71,7 @@ export default function App() {
     setBusy(true); setError('');
     try { setBooking(await fn()); } catch (e) { setError((e as Error).message); }
     setBusy(false);
-    loadTiers();
+    loadTiers(true);
   }
 
   const reserve = () => run(() => api<Booking>('/bookings', { userId, idempotencyKey: idemKey, eventId: EVENT_ID, items }));

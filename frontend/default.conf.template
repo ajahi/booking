@@ -1,0 +1,50 @@
+# Edge cache. This nginx plays the part of a CDN in front of the API: it keeps one copy of the seat map for 1 second
+# and serves it to everyone, so 50,000 pages polling every 5 s cost the API about one request per second.
+# A real CDN (CloudFront, Cloudflare...) does the same thing by honouring the Cache-Control header the API sends.
+# EDGE_CACHE_OFF=1 switches it off (used for the A/B load test). This file is a template: nginx's entrypoint fills in ${EDGE_CACHE_OFF}.
+proxy_cache_path /var/cache/nginx/edge levels=1:2 keys_zone=edge:10m max_size=100m inactive=10s use_temp_path=off;
+
+# Keep connections to the API open and reuse them. Without this, nginx opens a new TCP connection for
+# every proxied request, and under load it runs out of ports (error 99, "Address not available").
+upstream api {
+  server backend:3000;
+  keepalive 256;          # idle connections kept per nginx worker
+  keepalive_timeout 60s;  # must stay below Node's keepAliveTimeout (server.ts), so nginx closes first
+}
+
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+  index index.html;
+
+  # Built files have content hashes in their names, so they can be cached forever.
+  location /assets/ {
+    expires 1y;
+    add_header Cache-Control "public, immutable";
+  }
+
+  # Seat map: the hot read. Cached for 1 s at the edge.
+  location ~ ^/events/[0-9]+/tiers$ {
+    set $edge_off ${EDGE_CACHE_OFF};
+    proxy_pass http://api;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+
+    proxy_cache edge;
+    proxy_cache_key $uri;                          # ignore the query string, so ?fresh=... does not create new entries
+    proxy_cache_valid 200 1s;
+    proxy_cache_lock on;                           # on a miss one request goes to the API, the others wait for it
+    proxy_cache_use_stale updating error timeout;  # while one request refreshes, everyone else gets the old copy
+    proxy_cache_bypass $arg_fresh $edge_off;       # the UI asks for ?fresh=... right after the buyer changes something
+    proxy_no_cache $arg_fresh $edge_off;
+    add_header X-Cache-Status $upstream_cache_status;
+  }
+
+  # Everything else (event details, bookings, payments, tickets) always goes to the API. Writes are never cached.
+  # Same origin for the browser, so no CORS. Mirrors the Vite dev proxy.
+  location ~ ^/(events|bookings) {
+    proxy_pass http://api;
+    proxy_http_version 1.1;          # keep-alive to the upstream needs HTTP/1.1
+    proxy_set_header Connection "";  # and no "Connection: close"
+  }
+}

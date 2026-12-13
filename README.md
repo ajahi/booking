@@ -12,15 +12,31 @@ A concert ticket booking app. Pick exact seats on a hall map, hold them for 10 m
 docker compose up --build
 ```
 
+That is the normal three-tier setup: one container each for the database, the API and the UI (nginx). For the scaled-up version used in the load tests, see [Two compose files](#two-compose-files).
+
 | What | URL |
 | --- | --- |
 | App | http://localhost:8080 |
-| API | http://localhost:3000 |
+| API | http://localhost:8080/events and /bookings (through nginx), or directly on http://localhost:3000 |
 | Postgres | localhost:5432 (user `postgres`, password `postgres`, db `tickets`) |
 
 The backend container applies the migrations and seeds the demo event by itself. Nothing else to run.
 
-The database has no volume on purpose. `docker compose down` wipes it and the next `up` starts from a clean, fully available hall.
+The database lives in a named volume (`pgdata`), so bookings survive `docker compose down` and rebuilds. To start again from a clean, fully available hall, run `docker compose down -v` (the `-v` deletes the volume).
+
+### Two compose files
+
+| File | What it starts | Use it for |
+| --- | --- | --- |
+| `docker-compose.yml` | db, backend (1 container), frontend (nginx) | normal use and demos |
+| `docker-compose-scale.yml` | db, a one-shot `migrate`, backend (`BACKEND_REPLICAS`, default 3), frontend (nginx) | the k6 load tests |
+
+```bash
+docker compose -f docker-compose-scale.yml up -d --build
+BACKEND_REPLICAS=2 EDGE_CACHE_OFF=1 docker compose -f docker-compose-scale.yml up -d --build   # 2 API containers, edge cache off
+```
+
+Both use the same ports and the same database volume, so run only one at a time (`docker compose down --remove-orphans` before switching). The scale file also takes `WEB_CONCURRENCY` (Node processes per container, default 1) and `PG_POOL_MAX` (database connections per process, default 25). Keep replicas x WEB_CONCURRENCY x PG_POOL_MAX under Postgres's limit of 100. In the scale file the API containers have no host port, because several cannot share one.
 
 **Concurrency test** (the proof that double-booking can't happen):
 
@@ -30,7 +46,7 @@ npm ci
 API=http://localhost:8080 npm run test:concurrency
 ```
 
-It needs the app running and at least two free VIP seats. It sells out VIP and leaves those seats held, so reset with `docker compose down && docker compose up --build` before demoing again.
+It needs the app running and at least two free VIP seats. It sells out VIP and leaves those seats held, so reset with `docker compose down -v && docker compose up --build` before demoing again.
 
 A second test guards against deadlocks between reserving and cancelling:
 
@@ -182,7 +198,7 @@ This is the core of the exercise. The code comments in `backend/src/routes/booki
 The script is `k6/load.js`. It measures how many concurrent users this setup carries before the 500 ms p95 target or the error budget breaks.
 
 ```bash
-docker compose up --build          # the app must be running
+docker compose -f docker-compose-scale.yml up -d --build   # the app must be running (the normal file works too)
 k6 run k6/load.js                  # about 9 minutes, prints a table per step
 STEPS=100,500,1000 HOLD=30 k6 run k6/load.js   # a shorter custom ladder
 ```
@@ -281,14 +297,123 @@ Three changes on top of round 2, applied together (so the gain below is the sum 
 
 - **Deadlocks: 0.** The log has none (round 2 had 9). A new test, `npm run test:churn`, runs 40 workers reserving and cancelling the same 5 seats. Before the fix it failed every time with 14 to 36 server errors per run. After the fix it passes with 0.
 - **Database load fell** from a peak of about 960% CPU to about 330%, because the cache removed most of the tiers queries.
-- **At 8,000 users the Node API is probably the limit.** It peaked at about 111% CPU, so its one core was full (nginx peaked at 99%, Postgres at 334%). I did not run a round that proves this. Node is single-threaded, so the next step is several API instances behind nginx.
+- **At 8,000 users the limit looked like the single Node process.** It peaked at about 111% CPU, one core full (nginx 99%, Postgres 334%). That was a guess, and **round 4 shows it was wrong**: giving Node four processes did not help.
 - **Correctness held** again: counters matched the seat table exactly (drift 0), and nginx logged no errors.
+
+### Round 4: Node cluster (4 worker processes). It made things worse.
+
+Node runs JavaScript on one thread, so I used the built-in `cluster` module: a primary process starts `WEB_CONCURRENCY` workers (4 here) that share port 3000 (`backend/src/server.ts`). Details that clustering needed:
+
+- Each worker has its own database pool, so the pool size is now 80 connections split across the workers (20 each), which stays under Postgres's 100 (`backend/src/db.ts`).
+- Each worker has its own tiers cache. A worker that changes seats tells the others to clear theirs, through the primary, so a buyer sees their own change whichever worker answers next. Checked: 0 stale answers out of 20 after a reserve and after a cancel.
+- The expiry sweeper runs once, in the primary, and the primary restarts any worker that crashes.
+- Correctness tests passed with 4 workers (churn: 0 server errors, concurrency: exactly one winner per contested seat, 0 deadlocks).
+
+The ladder got a 10,000-user step for this round.
+
+| Concurrent users | Round 3 (1 process) tiers p95 | Round 4 (4 workers) tiers p95 | Round 4 reserve p95 | Round 4 failed | Result |
+| --- | --- | --- | --- | --- | --- |
+| 2,000 | 6 ms | 6 ms | 8 ms | 0% | pass |
+| 3,500 | 8 ms | 45 ms | 177 ms | 0% | pass |
+| 5,000 | 55 ms (pass) | 282 ms | 1,074 ms | 0% | **fail** |
+| 8,000 | 1,482 ms (fail) | 866 ms | 2,482 ms | 0% | fail |
+| 10,000 | n/a | 2,608 ms | 5,696 ms | 0.4% | fail |
+
+**Highest passing step: 3,500, down from 5,000 in round 3.** Four processes did not raise the ceiling on this machine, and below 8,000 users the latency was worse.
+
+What the measurements show:
+
+- **Node was not the bottleneck.** The four workers together peaked at only about 220% CPU (about 2 of 16 cores). My round 3 guess that one Node core was the limit was wrong.
+- **Postgres worked much harder:** its CPU peaked at about 840% (round 3: about 330%), sustained through the 5,000 to 8,000 steps. More processes means more database connections in use at once (80 instead of 30), more transactions fighting for the same hot rows, and the tiers cache is now split four ways.
+- **What I did not establish:** the exact cause. The likely suspects are the hot tier rows, the tiers query (several subqueries per call), and the cache being cleared on every write. Round 4 changed several things at once and I did not isolate them. I also did not re-run the 1-process setup on the 10,000 ladder as a control, so some of the gap could be run-to-run noise.
+- **At 10,000 users nginx also ran short of connections.** Its log shows `1024 worker_connections are not enough`, and k6 saw a few "connection refused" errors at the end. `worker_connections` in the nginx config needs raising for that size.
+- **Shared machine.** k6, nginx, the API, four workers and Postgres all compete for the same 16 threads, so adding CPU-hungry processes has a cost that a separate-server setup would not have.
+
+Correctness held again (drift 0, no double-booking), with 0 deadlocks and 0 worker crashes.
+
+**Where this leaves clustering:** the code works and was on during this round (`WEB_CONCURRENCY: 4`), but on this machine `WEB_CONCURRENCY: 1` measured better, so the default is now 1 (`WEB_CONCURRENCY=4` turns it on).
+
+### Round 5: edge cache (CDN stand-in), A/B test
+
+A real CDN cannot be tested from one laptop (no edge servers around the world), so nginx plays the edge: it keeps one copy of `GET /events/:id/tiers` for 1 second and serves it to everyone (`frontend/default.conf.template`). The API sends `Cache-Control: public, max-age=1`, so a real CDN would behave the same. Requests with `?fresh=...` skip the cache, and the UI uses that right after a buyer reserves, pays or cancels, so buyers see their own change at once. Plain polls can be up to 1 second old. Bookings and payments are never cached. nginx also got `worker_connections 8192` (the default 1024 ran out at 10,000 users in round 4), and the k6 script now downloads the JS and CSS files too.
+
+Same code, same machine, 1 API process (`WEB_CONCURRENCY=1`), only the cache switched (`EDGE_CACHE_OFF`):
+
+| Users | Cache off: tiers p95 | Cache on: tiers p95 | Cache off: reserve p95 | Cache on: reserve p95 | Result off | Result on |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 111 ms (first-step warm-up) | 1 ms | 11 ms | 5 ms | pass | pass |
+| 2,000 | 4 ms | 1 ms | 7 ms | 5 ms | pass | pass |
+| 3,500 | 7 ms | 1 ms | 7 ms | 5 ms | pass | pass |
+| 5,000 | 11 ms | 1 ms | 15 ms | 5 ms | pass | pass |
+| 8,000 | 268 ms (p99 452) | 2 ms (p99 102) | 742 ms | 174 ms | **fail** | **pass** |
+
+**Highest passing step: 8,000 with the edge cache, 5,000 without.** The cache hit rate was 100% on every step, and no request failed in either run.
+
+Caveats:
+
+- The ladder stopped at 8,000. With the cache on, nothing failed, so the real ceiling is higher and was not found.
+- The "off" run here (5,000 passing, 8,000 failing) is much better than round 4's 3,500, because it is one process again plus the larger nginx connection limit. It is also close to round 3's result.
+- Reserve latency also improved with the cache on, because the API no longer spends time answering seat-map polls.
+- This shows how much load an edge cache removes. It does not show the geographic latency a CDN gives real users.
+
+### Round 6: three API containers behind nginx
+
+`docker compose -f docker-compose-scale.yml up -d --build` starts three API containers (one process each). nginx finds them through the service name `backend` and spreads requests across them. What multiple containers needed:
+
+- Migrate and seed moved into a one-shot `migrate` service, so three containers do not race on the seed.
+- The backend no longer publishes a host port (three containers cannot share one). The API is reached through nginx on port 8080.
+- 25 database connections per container, so three containers use 75 of Postgres's 100.
+- Each container has its own in-process tiers cache, so a `?fresh` request now skips it and reads the database. Otherwise a buyer's refresh could land on a container that had not seen their change. Checked: 0 of 20 stale after a change.
+- Correctness with three containers: churn test 0 server errors, concurrency test exactly one winner of 100, 0 deadlocks.
+- The database now uses a named volume (`pgdata`). It was added during these runs, so runs 2 and 3 used it and run 1 did not. I do not expect that to matter.
+
+The tests also read the seat map with `?fresh` now. They failed once while reading it through the edge cache (stale by up to 1 second), although the database was correct.
+
+| Setup | 3,500 | 5,000 | 8,000 | 10,000 | Highest pass |
+| --- | --- | --- | --- | --- | --- |
+| 1 container, cache off | pass (tiers p95 101 ms) | pass (29 ms) | fail (2,820 ms) | fail (1,706 ms) | **5,000** |
+| 3 containers, cache off | pass (19 ms) | fail (reserve p95 824 ms) | fail (1,169 ms) | fail (1,836 ms) | **3,500** |
+| 3 containers, cache on | pass (3 ms) | pass (tiers 6 ms, reserve 48 ms) | fail (reserve p95 929 ms) | fail (reserve p95 925 ms) | **5,000** |
+
+No request failed, nginx logged no errors, 0 deadlocks, and the seat counts matched the table every time.
+
+**Three containers did not raise the ceiling on this machine.** Peak CPU shows why: each API container stayed under 100% (one core), while Postgres reached 520% and nginx 390% with the cache off. The Node processes were not the bottleneck, the same finding as round 4. More API containers just gave Postgres more connections to serve. With the cache on, the seat-map polls are no longer a problem (tiers p95 stayed under 70 ms even at 8,000), but reserve latency at 8,000 users was worse than round 5 with one container (929 ms against 174 ms). Run-to-run noise is large (the same setup moved by tens of milliseconds between runs), but that gap is too big to be noise alone.
+
+**Caveat:** everything here shares one laptop with 16 threads, including the load generator. Separate machines for the API, the database and k6 could give a different answer. What this does show is that the shared database is the next limit, not the number of Node processes.
+
+### Hot tier row test (database only, `pgbench`)
+
+Every reservation runs `UPDATE tiers SET remaining = remaining - 1 ...` on its tier's row, so all bookings in one tier queue behind that one row until their transaction commits. To measure what that costs, `bench/hotrow/` holds three `pgbench` scripts that run the same reserve and release transactions as `bookings.ts` straight against Postgres, with no Node, nginx or k6 in the way. Each client uses its own seat, so there are no seat conflicts and the only difference is the counter. One "transaction" below is a full reserve plus release.
+
+| Variant | 8 clients | 16 | 32 | 48 |
+| --- | --- | --- | --- | --- |
+| **A** all clients in one tier, with the counter (what the app does now) | 477/s | 414/s | 354/s | **341/s** (141 ms) |
+| **B** same, spread over the 3 tiers | 1,382/s | 1,100/s | 1,039/s | 947/s (51 ms) |
+| **C** one tier, counter removed | 2,785/s | 4,545/s | 5,306/s | **5,281/s** (9 ms) |
+
+Two runs per cell (at 48 clients: A 324 and 358, B 931 and 963, C 5,195 and 5,366), 15 seconds each, no failed transactions.
+
+- **The hot row is the bottleneck: about 15 times slower** than the same work without the counter (341 against 5,281 per second at 48 clients).
+- **Throughput falls as clients are added in A** (477 down to 341). That is the sign of a lock queue: more clients just wait longer. Without the counter it keeps rising.
+- **What Postgres waits on** (sampled at 48 clients): in A, 79% of active backends were waiting on row or transaction locks (`Lock:transactionid` 43%, `Lock:tuple` 36%). In C there were almost no lock waits, and the wait was the disk write-ahead log (`WALWrite` 67%), the normal cost of committing. This also explains the low CPU in the earlier rounds: the database was waiting, not working.
+- **Spreading across tiers (B) is 2.8 times faster**, which fits the same cause, but a flash sale for one tier cannot be spread.
+
+Caveats: this is the database alone on one laptop, with `pgbench` sharing the CPU. Seats never conflict here, and a real sale has many 409s, which also take the tier lock before they fail. Variant C does not show the cost of working out availability without the counter (a `count` over the seat table on read).
+
+Run it yourself (copy the database first, so the app's data is untouched):
+
+```bash
+docker exec ticket-booking-db-1 psql -U postgres -c "CREATE DATABASE hotrow"
+docker exec ticket-booking-db-1 sh -c "pg_dump -U postgres tickets | psql -q -U postgres hotrow"
+docker cp bench/hotrow/hot-with-counter.sql ticket-booking-db-1:/tmp/A.sql
+docker exec ticket-booking-db-1 pgbench -n -U postgres -f /tmp/A.sql -c 48 -j 8 -T 15 hotrow
+```
 
 ### What limited it, round by round
 
 1. **Round 1: nginx ran out of ports.** The log showed `connect() to the API failed (99: Address not available)`. nginx opened a new connection to the API for every request and ran out of ports. Fixed by keep-alive in round 2.
 2. **Round 2: the database.** Postgres sat at about 960% CPU (10 fully busy connections), because every tiers request ran several uncached subqueries. Fixed by the cache and the larger pool in round 3.
-3. **Round 3: probably the single Node process** at 8,000 users.
+3. **Round 3: unclear.** I guessed the single Node process. Round 4 disproved that (see below), so what limited round 3 at 8,000 users is not established.
 
 ### Correctness under load
 
@@ -300,7 +425,7 @@ Round 1 logged 2 deadlocks and round 2 logged 9. Reserve and release took their 
 
 ### Not done yet, and caveats
 
-- **Several API instances** are not run yet. That is the likely next step past 5,000, and it would also need the database pool kept under Postgres's connection limit (`instances x PG_POOL_MAX` must stay under `max_connections`, which is 100 here), or PgBouncer in front.
+- **More Node processes did not help on this machine** (round 4 below). Further scaling needs the database side looked at first.
 - **One machine, three runs.** The load generator shared the CPU with the app, and at the 3,500-user step in round 2 k6 itself ran low on socket buffer space. Treat 5,000 as a floor and not a ceiling for better hardware, and treat the 8,000 step as partly limited by the test machine.
 - **Changes are not isolated.** Round 3 applied three changes at once, so I can't say how much each one added.
 - **Smooth ramp.** A real flash sale arrives as a spike, which is harsher than this ladder.

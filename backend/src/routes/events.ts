@@ -21,7 +21,15 @@ eventsRouter.get('/:id', async (req, res) => {
 // the booking itself is always decided by the database, never by this cache.
 const TIERS_TTL_MS = 1000;
 const tiersCache = new Map<number, { at: number; data: Promise<unknown[]> }>();
-export const invalidateTiers = () => tiersCache.clear();
+// With several worker processes every worker has its own cache. A change made in one worker is announced to the
+// others through the cluster primary (see server.ts), so a buyer who just reserved sees it whichever worker answers next.
+export const invalidateTiers = () => {
+  tiersCache.clear();
+  process.send?.({ type: 'invalidate-tiers' }); // only defined inside a cluster worker
+};
+process.on('message', (msg) => {
+  if ((msg as { type?: string } | null)?.type === 'invalidate-tiers') tiersCache.clear();
+});
 
 async function queryTiers(eventId: number) {
   // `held` = tickets sitting in unexpired PENDING bookings (reserved, not yet paid). They are already
@@ -48,12 +56,21 @@ eventsRouter.get('/:id/tiers', async (req, res) => {
   const eventId = Number(req.params.id);
   if (!Number.isInteger(eventId)) return res.status(400).json({ error: 'invalid event id' });
 
+  // `?fresh` is sent by the UI right after the buyer's own change. With several API instances this instance's cache
+  // may not know about a change another instance made, so skip it and read the database.
+  if ('fresh' in req.query) {
+    res.set('Cache-Control', 'no-store');
+    return res.json(await queryTiers(eventId));
+  }
+
   let hit = tiersCache.get(eventId);
   if (!hit || Date.now() - hit.at >= TIERS_TTL_MS) {
     if (tiersCache.size > 100) tiersCache.clear(); // ids come from the URL: never let the cache grow without bound
     hit = { at: Date.now(), data: queryTiers(eventId) };
     tiersCache.set(eventId, hit);
   }
+  // Tells the edge cache (and any CDN or browser) it may reuse this response for 1 s.
+  res.set('Cache-Control', 'public, max-age=1');
   try {
     res.json(await hit.data);
   } catch (e) {

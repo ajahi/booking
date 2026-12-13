@@ -1,7 +1,7 @@
 // Load test: how many concurrent users can this setup carry?  Run:  k6 run k6/load.js
 //
 // Traffic mix (each virtual user, VU = one person with the page open):
-//   90% BROWSERS  open the page, then poll GET /events/1/tiers every ~5 s, like the real UI.
+//   90% BROWSERS  open the page (HTML + JS + CSS), then poll GET /events/1/tiers every ~5 s, like the real UI.
 //   10% BUYERS    pick a random free seat, reserve it, then cancel (so seats recycle and the hall never sells out).
 // Total users climb in steps (STEPS); every step is measured on its own, so you can see where it breaks.
 // A step "passes" when tiers p95 < 500 ms, reserve p95 < 500 ms and fewer than 1% unexpected errors.
@@ -19,6 +19,8 @@ const HOLD = Number(__ENV.HOLD || 45); // seconds measured at each step
 const STEP_MS = (RAMP + HOLD) * 1000;
 const BUYER_SHARE = 0.1;
 
+const edgeServed = new Counter('edge_served');  // seat-map answers served from the edge cache (HIT, STALE or UPDATING)
+const edgeTotal = new Counter('edge_total');    // all seat-map answers that carry an X-Cache-Status header
 const reserved = new Counter('reserved_ok');
 const conflicts = new Counter('seat_conflicts');
 
@@ -34,6 +36,9 @@ STEPS.forEach((_, i) => {
   thresholds[`http_req_duration{name:reserve,step:${i}}`] = ['p(95)<500'];
   thresholds[`http_req_failed{step:${i}}`] = ['rate<0.01'];
   thresholds[`http_reqs{step:${i}}`] = ['count>=0'];
+  thresholds[`http_req_duration{name:asset,step:${i}}`] = ['p(95)<500'];
+  thresholds[`edge_served{step:${i}}`] = ['count>=0'];
+  thresholds[`edge_total{step:${i}}`] = ['count>=0'];
 });
 
 export const options = {
@@ -48,17 +53,33 @@ export const options = {
 const step = () => String(Math.min(STEPS.length - 1, Math.floor((Date.now() - exec.scenario.startTime) / STEP_MS)));
 const JSON_HEADERS = { 'content-type': 'application/json' };
 
+// GET the seat map and note whether the edge cache answered it.
+function getTiers() {
+  const st = step();
+  const r = http.get(`${BASE}/events/1/tiers`, { tags: { name: 'tiers', step: st } });
+  const cs = r.headers['X-Cache-Status'];
+  if (cs) {
+    edgeTotal.add(1, { step: st });
+    if (cs === 'HIT' || cs === 'STALE' || cs === 'UPDATING') edgeServed.add(1, { step: st });
+  }
+  return r;
+}
+
 export function browse() {
   if (__ITER === 0) { // page load
-    http.get(`${BASE}/`, { tags: { name: 'page', step: step() } });
+    const page = http.get(`${BASE}/`, { tags: { name: 'page', step: step() } });
+    // A first visit also downloads the JS and CSS the page references.
+    for (const m of String(page.body).matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)) {
+      http.get(`${BASE}${m[1]}`, { tags: { name: 'asset', step: step() } });
+    }
     http.get(`${BASE}/events/1`, { tags: { name: 'event', step: step() } });
   }
-  http.get(`${BASE}/events/1/tiers`, { tags: { name: 'tiers', step: step() } });
+  getTiers();
   sleep(4 + Math.random() * 2); // the UI polls every 5 s
 }
 
 export function buy() {
-  const res = http.get(`${BASE}/events/1/tiers`, { tags: { name: 'tiers', step: step() } });
+  const res = getTiers();
   if (res.status !== 200) { sleep(2); return; }
   const free = [];
   for (const t of res.json()) {
@@ -86,13 +107,16 @@ export function handleSummary(data) {
   const rows = STEPS.map((users, i) => {
     const tiers = m(`http_req_duration{name:tiers,step:${i}}`), res = m(`http_req_duration{name:reserve,step:${i}}`);
     const fail = m(`http_req_failed{step:${i}}`)?.rate ?? 0, reqs = m(`http_reqs{step:${i}}`)?.count ?? 0;
-    const ok = !!tiers && tiers['p(95)'] < 500 && (!res || res['p(95)'] < 500) && fail < 0.01;
+    const asset = m(`http_req_duration{name:asset,step:${i}}`);
+    const served = m(`edge_served{step:${i}}`)?.count ?? 0, total = m(`edge_total{step:${i}}`)?.count ?? 0;
+    const ok = !!tiers && tiers['p(95)'] < 500 && (!res || res['p(95)'] < 500) && (!asset || asset['p(95)'] < 500) && fail < 0.01;
     return { step: i, users, reqPerSec: +(reqs / (RAMP + HOLD)).toFixed(0), tiersP95: tiers?.['p(95)'], tiersP99: tiers?.['p(99)'],
-             reserveP95: res?.['p(95)'], failPct: +(fail * 100).toFixed(2), ok };
+             reserveP95: res?.['p(95)'], assetP95: asset?.['p(95)'], cachePct: total ? Math.round((served / total) * 100) : null,
+             failPct: +(fail * 100).toFixed(2), ok };
   });
   const f = (v) => (v === undefined ? '    -' : v.toFixed(0).padStart(5));
-  const lines = ['', 'users  req/s  tiers p95  tiers p99  reserve p95  failed%  verdict',
-    ...rows.map((r) => `${String(r.users).padStart(5)} ${String(r.reqPerSec).padStart(6)}  ${f(r.tiersP95)} ms  ${f(r.tiersP99)} ms   ${f(r.reserveP95)} ms   ${String(r.failPct).padStart(5)}   ${r.ok ? 'PASS' : 'FAIL'}`)];
+  const lines = ['', 'users  req/s  tiers p95  tiers p99  reserve p95  asset p95  edge-cache%  failed%  verdict',
+    ...rows.map((r) => `${String(r.users).padStart(5)} ${String(r.reqPerSec).padStart(6)}  ${f(r.tiersP95)} ms  ${f(r.tiersP99)} ms   ${f(r.reserveP95)} ms  ${f(r.assetP95)} ms   ${(r.cachePct === null ? '-' : r.cachePct + '%').padStart(9)}   ${String(r.failPct).padStart(5)}   ${r.ok ? 'PASS' : 'FAIL'}`)];
   const best = [...rows].reverse().find((r) => r.ok);
   lines.push('', best ? `Highest passing step: ${best.users} concurrent users` : 'No step passed.',
     `Reservations made: ${m('reserved_ok')?.count ?? 0}, seat conflicts (409): ${m('seat_conflicts')?.count ?? 0}`, '');
