@@ -453,6 +453,20 @@ Round 1 logged 2 deadlocks and round 2 logged 9. Reserve and release took their 
 
 ## Scaling: the plan
 
+**TL;DR: seven load-test rounds on one laptop took the highest passing step from 1,000 to 10,000 concurrent users** (p95 under 500 ms, under 1% failed). Details are in "Load testing (k6)" above.
+
+| Round | What changed | Highest passing step | Lesson |
+| --- | --- | --- | --- |
+| 1 | Baseline, nothing tuned | 1,000 | nginx ran out of ports (it opened a new connection to the API for every request) |
+| 2 | nginx keep-alive to the API | 2,000 | The failures were config, not capacity |
+| 3 | Deadlock fix, database pool 10 to 30, 1-second tiers cache | 5,000 | Fixing a real deadlock the test found, and caching the hot read |
+| 4 | Node cluster, 4 worker processes | 3,500 (worse) | More Node processes did not help: Postgres was the limit, not Node |
+| 5 | nginx edge cache (CDN stand-in) | 8,000 with it, 5,000 without | Caching the seat map removes most of the API's load |
+| 6 | 3 API containers behind nginx | 3,500 to 5,000 (no gain) | More containers only queued on the same database row |
+| 7 | Hot tier row removed (found with a `pgbench` test: about 15 times slower with it) | **10,000** with 3 containers, cache on or off | With the row gone, adding containers finally scales |
+
+The ladder stopped at 10,000, so the real ceiling is higher. Everything is one laptop that also ran the load generator.
+
 What the load tests showed so far: **3 API containers passed 10,000 concurrent users** on one laptop (the ladder stopped there, so the real ceiling is higher). Everything below is what I would do next. None of it is built or measured yet unless it says so.
 
 | Requirement | Approach | Status |
