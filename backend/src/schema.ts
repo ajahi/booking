@@ -18,17 +18,12 @@ export const tiers = pgTable('tiers', {
   name: text('name').notNull(),
   priceCents: integer('price_cents').notNull(),
   capacity: integer('capacity').notNull(),
-  remaining: integer('remaining').notNull(),
   // Hall layout, front to back: seats per row, and the tier's first row in the whole hall. See layout.ts.
   firstRow: integer('first_row').notNull().default(0),
   rowSizes: integer('row_sizes').array().notNull().default(sql`'{}'::int[]`),
 }, (t) => [
   unique().on(t.eventId, t.name),
   check('tiers_price_check', sql`${t.priceCents} >= 0`),
-  // Backstop against overselling: even a buggy query can never push remaining
-  // below 0. The real guard is the conditional UPDATE in the booking code;
-  // this makes the database itself refuse if that is ever wrong.
-  check('tiers_remaining_check', sql`${t.remaining} >= 0 AND ${t.remaining} <= ${t.capacity}`),
 ]);
 
 export const bookingStatus = pgEnum('booking_status', ['PENDING', 'CONFIRMED', 'FAILED', 'EXPIRED']);

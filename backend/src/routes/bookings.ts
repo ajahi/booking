@@ -71,22 +71,21 @@ bookingsRouter.post('/', async (req, res) => {
       const priced: [number, number[], number, string[]][] = [];
       for (const [tierId, seats] of lines) {
         const q = seats.length;
-        // RACE-CONDITION GUARD. Check and decrement are ONE atomic statement. Postgres row-locks the
-        // tier; a concurrent buyer waits for our commit, then re-evaluates `remaining >= q` against
-        // the new value. Exactly one of two buyers for the last ticket matches. Works across any
-        // number of app instances because the lock lives in the database, not in Node memory.
+        // A plain read: tier rows never change while selling, so nothing is locked here. Earlier versions kept a
+        // `remaining` counter on this row and decremented it on every booking, which made every buyer in a tier queue
+        // behind one row lock (load test: ~15x slower, see README "Hot tier row test"). The seat insert below is now the
+        // only guard, and it only conflicts when two buyers want the same seat.
         const r = await c.query(
-          `UPDATE tiers SET remaining = remaining - $1
-            WHERE id = $2 AND event_id = $3 AND remaining >= $1 RETURNING price_cents, capacity, first_row AS "firstRow", row_sizes AS "rowSizes"`,
-          [q, tierId, eventId]);
-        if (r.rowCount === 0) throw new HttpError(409, `tier ${tierId} not found for event or not enough tickets`);
+          `SELECT price_cents, capacity, first_row AS "firstRow", row_sizes AS "rowSizes"
+             FROM tiers WHERE id = $1 AND event_id = $2`, [tierId, eventId]);
+        if (r.rowCount === 0) throw new HttpError(409, `tier ${tierId} not found for event`);
         const { price_cents: price, capacity, firstRow, rowSizes } = r.rows[0];
         if (seats.some((s) => s >= capacity)) throw new HttpError(400, `tier ${tierId} has no such seat`);
         total += price * q;
         priced.push([tierId, seats, price, seats.map((s) => seatLabel(firstRow, rowSizes, s))]);
       }
       // A concurrent retry with the same key blocks here on the unique index until the first
-      // commits, then DO NOTHING fires. We roll back (returning the stock) and serve the original.
+      // commits, then DO NOTHING fires. We roll back (so the seats are not held twice) and serve the original.
       const b = await c.query(
         `INSERT INTO bookings (user_id, event_id, status, total_cents, idempotency_key, expires_at)
          VALUES ($1, $2, 'PENDING', $3, $4, now() + make_interval(mins => $5))
@@ -96,7 +95,7 @@ bookingsRouter.post('/', async (req, res) => {
       for (const [tierId, seats, price, labels] of priced) {
         await c.query(`INSERT INTO booking_items (booking_id, tier_id, quantity, unit_price_cents) VALUES ($1,$2,$3,$4)`,
           [b.rows[0].id, tierId, seats.length, price]);
-        // SEAT-LEVEL GUARD. If another booking already holds any of these seats, the primary key rejects
+        // RACE-CONDITION GUARD (the only one). If another booking already holds any of these seats, the primary key rejects
         // the insert (23505, handled below as 409). A concurrent buyer of the same seat blocks here until
         // the first transaction commits or rolls back, so only one of them can ever own it.
         await c.query(
@@ -214,20 +213,10 @@ bookingsRouter.get('/:id/ticket.pdf', async (req, res) => {
   doc.end();
 });
 
+// Releasing is just deleting the seat rows: there is no counter to give back. A reserve waiting to insert the same
+// seat then proceeds. No tier row is locked, so reserve and release cannot deadlock on tiers (the earlier deadlock).
 async function releaseStock(c: pg.PoolClient, bookingIds: string[]) {
-  // LOCK ORDER. Reservation locks tier rows (in id order) and then inserts seats. Releasing must take the same
-  // order: tiers first, then seats. Deleting seats first and the tier after is the opposite order, and a reserve
-  // and a cancel for the same seat then wait on each other: a deadlock (load test: ~0.05% of reservations).
-  await c.query(
-    `SELECT id FROM tiers
-      WHERE id IN (SELECT tier_id FROM booking_items WHERE booking_id = ANY($1::uuid[]))
-      ORDER BY id FOR UPDATE`, [bookingIds]);
-  await c.query(`DELETE FROM booking_seats WHERE booking_id = ANY($1::uuid[])`, [bookingIds]); // free the seats
-  await c.query(
-    `UPDATE tiers t SET remaining = t.remaining + s.q
-       FROM (SELECT tier_id, sum(quantity)::int AS q FROM booking_items
-              WHERE booking_id = ANY($1::uuid[]) GROUP BY tier_id) s
-      WHERE t.id = s.tier_id`, [bookingIds]);
+  await c.query(`DELETE FROM booking_seats WHERE booking_id = ANY($1::uuid[])`, [bookingIds]);
 }
 
 // Expiry sweeper: PENDING holds past expires_at become EXPIRED and their stock goes back on sale.

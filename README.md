@@ -139,11 +139,11 @@ The only allowed moves are `PENDING` to `CONFIRMED`, `FAILED` or `EXPIRED`. Ever
 
 1. **See availability.** `GET /events/1/tiers` returns each tier with its price, capacity, how many are left, and the exact `takenSeats` (confirmed) and `heldSeats` (reserved, not expired).
 2. **Reserve.** `POST /bookings` with the user, an idempotency key and the chosen seats. In one transaction the server:
-   - decrements each tier's `remaining` with a conditional update,
+   - reads each tier's price and capacity (no lock),
    - inserts the booking as `PENDING` with `expires_at = now + 10 minutes`,
    - inserts the booking items and the seats.
    If any seat is already held or sold, the whole transaction rolls back and the API answers 409.
-3. **Pay.** `POST /bookings/:id/pay`. Success moves the booking to `CONFIRMED`. Failure or cancel moves it to `FAILED` and releases the seats and the counter. If the hold has already expired it answers 409.
+3. **Pay.** `POST /bookings/:id/pay`. Success moves the booking to `CONFIRMED`. Failure or cancel moves it to `FAILED` and releases the seats. If the hold has already expired it answers 409.
 4. **Expire.** A sweeper runs every 10 seconds on every API instance. It moves overdue `PENDING` bookings to `EXPIRED` and releases their seats.
 
 ### API
@@ -163,13 +163,13 @@ The only allowed moves are `PENDING` to `CONFIRMED`, `FAILED` or `EXPIRED`. Ever
 This is the core of the exercise. The code comments in `backend/src/routes/bookings.ts` mark each guard.
 
 1. **A unique seat key.** `booking_seats` has `PRIMARY KEY (tier_id, seat_no)`. If two buyers try the same seat at the same moment, Postgres lets exactly one insert through. The other waits for the first transaction to finish, then fails with a unique violation, which the API turns into a 409. This works across any number of API instances because the lock lives in the database, not in Node memory. (An in-process lock or an algorithm like Dekker's only works inside one process, so it breaks as soon as there are two instances.)
-2. **An atomic stock counter.** `UPDATE tiers SET remaining = remaining - $q WHERE id = $id AND remaining >= $q` checks and decrements in one statement. Never read-then-write. A `CHECK (remaining >= 0 AND remaining <= capacity)` constraint is the last backstop.
-3. **One transaction.** Counter, booking, items and seats succeed together or not at all.
+2. **Capacity check.** A seat number must be below the tier's capacity, so seats can't exist beyond what the tier has. There is no stock counter any more: "N left" is capacity minus the seats in the seat table, worked out when the seat map is read. An earlier version kept a `remaining` counter and decremented it on every booking, which made every buyer in a tier queue behind one row (see "Hot tier row test").
+3. **One transaction.** Booking, items and seats succeed together or not at all.
 4. **Idempotency.** `UNIQUE (user_id, idempotency_key)`. A retry or a double click returns the original booking instead of creating a second one. A concurrent duplicate is caught by the unique index.
-5. **No deadlocks.** Tiers and seats are always locked in sorted order, so two multi-seat bookings can't wait on each other forever.
+5. **No deadlocks.** Seats are always inserted in sorted order, and no tier row is locked, so two multi-seat bookings can't wait on each other forever. Releasing a booking only deletes its seats.
 6. **Payment never holds a lock.** The reservation transaction ends before payment starts. The seat stays protected by its `PENDING` row, not by an open transaction, so a slow payment can't block anyone.
 
-`npm run test:concurrency` checks this against the real database: 100 buyers on the same seat produce exactly one winner, and every VIP seat contested by two buyers is sold exactly once, with the counter matching the seat table.
+`npm run test:concurrency` checks this against the real database: 100 buyers on the same seat produce exactly one winner, and every VIP seat contested by two buyers is sold exactly once, with the derived "N left" matching the seat table.
 
 ---
 
@@ -177,9 +177,9 @@ This is the core of the exercise. The code comments in `backend/src/routes/booki
 
 - **Postgres as the single source of truth.** Correctness comes from constraints and transactions, so there is no extra lock service to run. The cost is that writes for one event go through one primary.
 - **Reserve then pay (`PENDING` with a 10-minute hold).** Taking payment inside the transaction would hold row locks during a slow external call and wreck latency. A hold also gives the buyer time to pay. The cost is an expiry sweeper and seats that can be briefly locked by someone who walks away.
-- **Two guards on purpose.** The seat primary key prevents the same seat being sold twice. The tier counter gives cheap "N left" numbers and a hard cap. They are redundant, so a bug in one can't oversell.
-- **Raw SQL on the booking path, Drizzle for the schema.** The guard is one conditional `UPDATE`, which reads more clearly as SQL than as query-builder calls. Drizzle still owns the schema and migrations.
-- **GA is modelled as numbered seats (198).** That keeps one model for all tiers and lets the map show real seats. A real GA tier with thousands of unnumbered tickets would use only the counter. The code paths for that are already separate.
+- **One guard, no counter.** The seat primary key is the only thing that stops a seat being sold twice, plus a capacity check. I first had a second guard, a `remaining` counter per tier, but the load test showed it made all buyers in a tier wait for one row (about 15 times slower in a database-only test), so I removed it. "N left" is computed from the seat table, and the 1-second cache keeps that cheap.
+- **Raw SQL on the booking path, Drizzle for the schema.** The booking transaction reads more clearly as SQL than as query-builder calls. Drizzle still owns the schema and migrations.
+- **GA is modelled as numbered seats (198).** That keeps one model for all tiers and lets the map show real seats. A real GA tier with thousands of unnumbered tickets would need a counter again, split into buckets so it does not become a hot row.
 - **Polling every 5 seconds** instead of websockets. Simple and robust. Server-sent events would make the hall update instantly if this mattered.
 - **Mock users, simulated payment, no auth,** as the brief allows.
 - **Tickets are fetched by order id.** The order id is a random UUID, so it works as a secret link, which is enough for mock users. A real app would also check the signed-in owner. The PDF is generated on the server with `pdfkit`, so the printed and downloaded tickets come from the same data. There is no QR or barcode.
@@ -398,7 +398,7 @@ Two runs per cell (at 48 clients: A 324 and 358, B 931 and 963, C 5,195 and 5,36
 - **What Postgres waits on** (sampled at 48 clients): in A, 79% of active backends were waiting on row or transaction locks (`Lock:transactionid` 43%, `Lock:tuple` 36%). In C there were almost no lock waits, and the wait was the disk write-ahead log (`WALWrite` 67%), the normal cost of committing. This also explains the low CPU in the earlier rounds: the database was waiting, not working.
 - **Spreading across tiers (B) is 2.8 times faster**, which fits the same cause, but a flash sale for one tier cannot be spread.
 
-Caveats: this is the database alone on one laptop, with `pgbench` sharing the CPU. Seats never conflict here, and a real sale has many 409s, which also take the tier lock before they fail. Variant C does not show the cost of working out availability without the counter (a `count` over the seat table on read).
+This test was run on the old design, before the counter was removed. Caveats: it is the database alone on one laptop, with `pgbench` sharing the CPU, and seats never conflict here. Variant C does not show the cost of working out availability without the counter (a `count` over the seat table on read).
 
 Run it yourself (copy the database first, so the app's data is untouched):
 
@@ -408,6 +408,26 @@ docker exec ticket-booking-db-1 sh -c "pg_dump -U postgres tickets | psql -q -U 
 docker cp bench/hotrow/hot-with-counter.sql ticket-booking-db-1:/tmp/A.sql
 docker exec ticket-booking-db-1 pgbench -n -U postgres -f /tmp/A.sql -c 48 -j 8 -T 15 hotrow
 ```
+
+### Round 7: the hot tier row removed
+
+The `tiers.remaining` counter is gone (migration `0003`). Reserving reads the tier with no lock, the seat primary key is the only booking guard, releasing just deletes the seats, and "N left" is capacity minus the seats held, computed when the seat map is read. Checked: churn test 0 server errors, concurrency test exactly one winner of 100 and 47 of 47 seats sold once, 0 deadlocks.
+
+Same ladder, same machine, run through `docker-compose-scale.yml`:
+
+| Setup | 3,500 | 5,000 | 8,000 | 10,000 | Highest pass |
+| --- | --- | --- | --- | --- | --- |
+| 1 container, cache off | pass | fail (tiers p95 310 ms, reserve 804 ms) | fail | fail | 3,500 |
+| 1 container, cache on | pass | pass | fail (reserve 1,311 ms) | pass | 10,000 (8,000 failed) |
+| **3 containers, cache off** | pass (reserve p95 8 ms) | pass (43 ms) | **pass** (255 ms) | **pass** (426 ms) | **10,000** |
+| **3 containers, cache on** | pass (7 ms) | pass (7 ms) | **pass** (123 ms) | **pass** (230 ms) | **10,000** |
+
+Before this change (round 6), 3 containers with the cache off failed at 5,000 and with the cache on failed at 8,000. Now both pass every step up to 10,000, with 0 failed requests, 0 nginx errors, 0 deadlocks.
+
+- **Three containers finally help.** Before, extra API containers only gave the database more connections to queue on one row. With the row gone, adding containers scales. With 3 containers and the cache off, Postgres peaked at about 700% CPU and the three API containers at about 100% each, so the work is spread and nothing is stuck waiting.
+- **One container is now limited by Node.** Its API container sat at 100 to 107% CPU (one core). Its results are noisy: with the cache on it failed 8,000 but passed 10,000, so treat single-container results as roughly 3,500 to 5,000 and not as a clean ceiling.
+- **The ladder ends at 10,000, and the 3-container runs passed every step.** The real ceiling was not found. Reserve p95 at 10,000 was 230 ms (cache on) and 426 ms (cache off), close to the 500 ms target.
+- **Caveats:** one laptop, with k6, nginx, three API containers and Postgres sharing 16 threads. About two thirds of reservations in the high steps were 409 (seat taken), which is realistic for a sale but not a clean throughput number.
 
 ### What limited it, round by round
 
@@ -452,7 +472,7 @@ Round 1 logged 2 deadlocks and round 2 logged 9. Reserve and release took their 
 
 - Most of those users browse. Only a small share book. Cache `GET /events/:id/tiers` for 1 to 2 seconds in Redis or at the CDN, so the polling load of 50,000 viewers (about 10,000 requests a second at a 5-second poll) never reaches Postgres. Use server-sent events later to cut polling.
 - Put PgBouncer in front of Postgres and size the pool to the database, not to the number of users.
-- **The honest bottleneck:** a hot event hammers a few rows. The tier counter row serializes every booking for that tier. Because the seat primary key already guarantees correctness, the counter can be removed or sharded for hot tiers and "N left" derived from the seat table.
+- **The honest bottleneck, found and fixed:** the tier counter row serialized every booking for a tier. It is removed now (round 7). What is left is one Postgres primary taking all writes for an event, which is the limit to watch.
 - For a flash sale, add a virtual waiting room or a queue in front of `POST /bookings`, with rate limiting per user, so the database sees a steady stream and not a spike.
 - Run the sweeper as a single scheduled job (or leader-elected) at that size instead of on every instance.
 

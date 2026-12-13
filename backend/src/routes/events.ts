@@ -33,9 +33,11 @@ process.on('message', (msg) => {
 
 async function queryTiers(eventId: number) {
   // `held` = tickets sitting in unexpired PENDING bookings (reserved, not yet paid). They are already
-  // subtracted from `remaining`; the UI shows them as "on hold" so buyers know they may come back.
+  // counted out of `remaining`; the UI shows them as "on hold" so buyers know they may come back.
+  // `remaining` is worked out from the seat table (no stored counter, so booking never contends on a tier row).
   const { rows } = await pool.query(
-    `SELECT t.id, t.event_id AS "eventId", t.name, t.price_cents AS "priceCents", t.capacity, t.remaining,
+    `SELECT t.id, t.event_id AS "eventId", t.name, t.price_cents AS "priceCents", t.capacity,
+            t.capacity - (SELECT count(*) FROM booking_seats s WHERE s.tier_id = t.id)::int AS remaining,
             t.first_row AS "firstRow", t.row_sizes AS "rowSizes",
             COALESCE((SELECT sum(bi.quantity) FROM booking_items bi JOIN bookings b ON b.id = bi.booking_id
                        WHERE bi.tier_id = t.id AND b.status = 'PENDING' AND b.expires_at > now()), 0)::int AS held,
