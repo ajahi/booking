@@ -47,6 +47,15 @@ export const bookings = pgTable('bookings', {
   unique().on(t.userId, t.idempotencyKey),
 ]);
 
+// One row per reserved seat. The PRIMARY KEY (tier_id, seat_no) is the double-booking guard at seat level:
+// two transactions inserting the same seat cannot both succeed, whatever the timing or instance count.
+// Rows are deleted when a booking fails or expires, which frees the seat.
+export const bookingSeats = pgTable('booking_seats', {
+  tierId: integer('tier_id').notNull().references(() => tiers.id),
+  seatNo: integer('seat_no').notNull(),
+  bookingId: uuid('booking_id').notNull().references(() => bookings.id, { onDelete: 'cascade' }),
+}, (t) => [primaryKey({ columns: [t.tierId, t.seatNo] })]);
+
 export const bookingItems = pgTable('booking_items', {
   bookingId: uuid('booking_id').notNull().references(() => bookings.id, { onDelete: 'cascade' }),
   tierId: integer('tier_id').notNull().references(() => tiers.id),

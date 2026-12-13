@@ -42,15 +42,21 @@ bookingsRouter.post('/', async (req, res) => {
   const { userId, idempotencyKey, eventId, items } = req.body ?? {};
   if (typeof userId !== 'string' || typeof idempotencyKey !== 'string' || !userId || !idempotencyKey
       || !Number.isInteger(eventId) || !Array.isArray(items) || items.length === 0
-      || !items.every((i: any) => Number.isInteger(i?.tierId) && Number.isInteger(i?.quantity) && i.quantity > 0)) {
-    return res.status(400).json({ error: 'need userId, idempotencyKey, eventId, items[{tierId, quantity>0}]' });
+      || !items.every((i: any) => Number.isInteger(i?.tierId) && Array.isArray(i.seats) && i.seats.length > 0
+                                  && i.seats.every((s: unknown) => Number.isInteger(s) && (s as number) >= 0))) {
+    return res.status(400).json({ error: 'need userId, idempotencyKey, eventId, items[{tierId, seats:[seatNo>=0]}]' });
   }
 
-  // Merge duplicate tiers, then sort by tierId: every transaction locks tier rows in the same
-  // order, so two multi-tier bookings can never deadlock each other.
-  const qty = new Map<number, number>();
-  for (const i of items) qty.set(i.tierId, (qty.get(i.tierId) ?? 0) + i.quantity);
-  const lines = [...qty].sort((a, b) => a[0] - b[0]);
+  // Merge duplicate tiers/seats, then sort by tierId and seat number: every transaction takes its locks in
+  // the same order, so two multi-tier or multi-seat bookings can never deadlock each other.
+  const seatsByTier = new Map<number, Set<number>>();
+  for (const i of items) {
+    const set = seatsByTier.get(i.tierId) ?? new Set<number>();
+    i.seats.forEach((s: number) => set.add(s));
+    seatsByTier.set(i.tierId, set);
+  }
+  const lines = [...seatsByTier].map(([tierId, set]): [number, number[]] => [tierId, [...set].sort((a, b) => a - b)])
+    .sort((a, b) => a[0] - b[0]);
 
   // Retry of an already-processed request: return the original result.
   const prior = await findBooking(pool, 'b.user_id = $1 AND b.idempotency_key = $2', [userId, idempotencyKey]);
@@ -59,19 +65,21 @@ bookingsRouter.post('/', async (req, res) => {
   try {
     const id = await tx(async (c) => {
       let total = 0;
-      const priced: [number, number, number][] = [];
-      for (const [tierId, q] of lines) {
+      const priced: [number, number[], number][] = [];
+      for (const [tierId, seats] of lines) {
+        const q = seats.length;
         // RACE-CONDITION GUARD. Check and decrement are ONE atomic statement. Postgres row-locks the
         // tier; a concurrent buyer waits for our commit, then re-evaluates `remaining >= q` against
         // the new value. Exactly one of two buyers for the last ticket matches. Works across any
         // number of app instances because the lock lives in the database, not in Node memory.
         const r = await c.query(
           `UPDATE tiers SET remaining = remaining - $1
-            WHERE id = $2 AND event_id = $3 AND remaining >= $1 RETURNING price_cents`,
+            WHERE id = $2 AND event_id = $3 AND remaining >= $1 RETURNING price_cents, capacity`,
           [q, tierId, eventId]);
         if (r.rowCount === 0) throw new HttpError(409, `tier ${tierId} not found for event or not enough tickets`);
+        if (seats.some((s) => s >= r.rows[0].capacity)) throw new HttpError(400, `tier ${tierId} has no such seat`);
         total += r.rows[0].price_cents * q;
-        priced.push([tierId, q, r.rows[0].price_cents]);
+        priced.push([tierId, seats, r.rows[0].price_cents]);
       }
       // A concurrent retry with the same key blocks here on the unique index until the first
       // commits, then DO NOTHING fires. We roll back (returning the stock) and serve the original.
@@ -81,9 +89,14 @@ bookingsRouter.post('/', async (req, res) => {
          ON CONFLICT (user_id, idempotency_key) DO NOTHING RETURNING id`,
         [userId, eventId, total, idempotencyKey, HOLD_MINUTES]);
       if (b.rowCount === 0) throw new HttpError(200, 'duplicate');
-      for (const [tierId, q, price] of priced) {
+      for (const [tierId, seats, price] of priced) {
         await c.query(`INSERT INTO booking_items (booking_id, tier_id, quantity, unit_price_cents) VALUES ($1,$2,$3,$4)`,
-          [b.rows[0].id, tierId, q, price]);
+          [b.rows[0].id, tierId, seats.length, price]);
+        // SEAT-LEVEL GUARD. If another booking already holds any of these seats, the primary key rejects
+        // the insert (23505, handled below as 409). A concurrent buyer of the same seat blocks here until
+        // the first transaction commits or rolls back, so only one of them can ever own it.
+        await c.query(`INSERT INTO booking_seats (tier_id, seat_no, booking_id) SELECT $1, unnest($2::int[]), $3`,
+          [tierId, seats, b.rows[0].id]);
       }
       return b.rows[0].id as string;
     });
@@ -93,6 +106,7 @@ bookingsRouter.post('/', async (req, res) => {
       return res.status(200).json(await findBooking(pool, 'b.user_id = $1 AND b.idempotency_key = $2', [userId, idempotencyKey]));
     }
     if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
+    if ((e as { code?: string }).code === '23505') return res.status(409).json({ error: 'one of those seats was just taken' });
     throw e;
   }
 });
@@ -123,6 +137,7 @@ bookingsRouter.get('/:id', async (req, res) => {
 });
 
 async function releaseStock(c: pg.PoolClient, bookingIds: string[]) {
+  await c.query(`DELETE FROM booking_seats WHERE booking_id = ANY($1::uuid[])`, [bookingIds]); // free the seats
   // ponytail: single UPDATE locks tier rows in arbitrary order; add ordered locking if deadlocks show up.
   await c.query(
     `UPDATE tiers t SET remaining = t.remaining + s.q
